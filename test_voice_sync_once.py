@@ -196,7 +196,89 @@ def test_502_after_server_create_marks_unknown_then_reconciles_without_second_po
     assert guard.summary() == {READY: 1, UNKNOWN: 0, PENDING: 0, FAILED: 0}
 
 
-def test_timeout_when_server_did_not_create_reconciles_absent_then_creates_once(guard, api):
+@pytest.fixture
+def clock(monkeypatch):
+    now = [1_000_000.0]
+    monkeypatch.setattr(vso.time, "time", lambda: now[0])
+    return now
+
+
+def test_empty_list_right_after_a_lost_reply_is_not_trusted(guard, api, clock):
+    """Elevated latency: the client gives up, the voice appears later. Asking again must not make a second one."""
+    c = api.make_client()
+    api.clone_behavior = lambda _kw: (_ for _ in ()).throw(TimeoutError("timed out"))
+    with pytest.raises(UnknownOutcomeError):
+        guard.clone(c, clip=b"RIFF", name="Slow", language="en")
+    api.clone_behavior = None
+
+    for _ in range(3):  # asking again and again must not restart the clock either
+        clock[0] += 39
+        with pytest.raises(UnknownOutcomeError, match="may still finish"):
+            guard.clone(c, clip=b"RIFF", name="Slow", language="en")
+    assert api.clone_calls == 1
+
+    tag = make_tag(guard.events()[0]["intent_key"])
+    api.stored.append(SimpleNamespace(id="v_late", is_owner=True, description=tag, created_at="2026-12-29T00:00:09Z"))
+    res = guard.clone(c, clip=b"RIFF", name="Slow", language="en")
+    assert res.voice_id == "v_late" and res.source == "reconciled" and api.clone_calls == 1
+
+
+def test_empty_list_is_trusted_once_the_settle_time_has_passed(guard, api, clock):
+    c = api.make_client()
+    api.clone_behavior = lambda _kw: (_ for _ in ()).throw(TimeoutError("timed out"))
+    with pytest.raises(UnknownOutcomeError):
+        guard.clone(c, clip=b"RIFF", name="Gone", language="en")
+    api.clone_behavior = None
+    clock[0] += 119
+    with pytest.raises(UnknownOutcomeError):
+        guard.clone(c, clip=b"RIFF", name="Gone", language="en")
+    clock[0] += 2
+    assert guard.clone(c, clip=b"RIFF", name="Gone", language="en").source == "created" and api.clone_calls == 2
+
+
+def test_stale_empty_list_does_not_send_a_second_post(tmp_path, api):
+    """Worker B reads an empty list. Before B acts, worker A posts and loses the reply. B must not post on old news."""
+    g = VoiceSyncGuard(tmp_path / "race.db", settle_seconds=0)
+    c = api.make_client()
+
+    def ask():
+        return g.clone(c, clip=b"RIFF", name="Race", language="en")
+
+    api.clone_behavior = lambda _kw: (_ for _ in ()).throw(TimeoutError("never arrived"))
+    with pytest.raises(UnknownOutcomeError):
+        ask()
+
+    def create_then_lose_reply(kwargs):
+        api.stored.append(SimpleNamespace(id="v_a", is_owner=True, description=kwargs["description"], created_at="1"))
+        raise TimeoutError("reply lost")
+
+    api.clone_behavior = create_then_lose_reply
+
+    def list_while_a_works(**_kw):
+        api.list_behavior = None
+        with pytest.raises(UnknownOutcomeError):
+            ask()  # worker A runs from start to finish here
+        return []  # what B saw before that
+
+    api.list_behavior = list_while_a_works
+    with pytest.raises(InFlightError):
+        ask()
+    assert [v.id for v in api.stored] == ["v_a"]
+    assert ask().voice_id == "v_a"
+
+
+def test_extra_voice_options_change_the_fingerprint_and_transport_options_do_not(guard, api):
+    c = api.make_client()
+    base = guard.localize(c, voice_id="v", name="ES", accent="mexican")
+    assert guard.localize(c, voice_id="v", name="ES", accent="mexican", timeout=5).source == "cached"
+    assert guard.localize(c, voice_id="v", name="ES", accent="mexican", tagline="calm").intent_key != base.intent_key
+    plain = guard.clone(c, clip=b"RIFF", name="N", language="en")
+    assert guard.clone(c, clip=b"RIFF", name="N", language="en", extra_headers={"x": "1"}).source == "cached"
+    assert guard.clone(c, clip=b"RIFF", name="N", language="en", extra_body={"mode": "b"}).intent_key != plain.intent_key
+
+
+def test_timeout_when_server_did_not_create_reconciles_absent_then_creates_once(tmp_path, api):
+    guard = VoiceSyncGuard(tmp_path / "voices.db", settle_seconds=0)
     c = api.make_client()
 
     def timeout_before_create(_kwargs):

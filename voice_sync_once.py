@@ -27,6 +27,7 @@ from typing import Any
 MAX_CLIP_BYTES = 16 * 1024 * 1024  # Documented Cartesia Instant Voice Clone limit (16 MB)
 TAG_RE = re.compile(r"\[vkey:([0-9a-f]{16})\]")
 DETERMINISTIC_CLIENT_ERRORS = frozenset({400, 401, 403, 404, 413, 415, 422})
+TRANSPORT_OPTIONS = frozenset({"timeout", "extra_headers", "extra_query"})  # do not change which voice is made
 
 READY, PENDING, UNKNOWN, FAILED = "ready", "pending", "unknown", "failed"
 
@@ -64,8 +65,14 @@ class ReconcileReport:
 
 
 def _canonical_hash(payload: dict[str, Any]) -> str:
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
+
+
+def _voice_options(extra: dict[str, Any]) -> dict[str, Any]:
+    """Extra keyword arguments that describe the voice, so they belong in its fingerprint."""
+    options = {k: v for k, v in extra.items() if k not in TRANSPORT_OPTIONS}
+    return {"extra": options} if options else {}
 
 
 def make_tag(intent_key: str) -> str:
@@ -132,10 +139,14 @@ def _voice_sort_key(voice: Any) -> tuple[str, str]:
 
 
 class VoiceSyncGuard:
-    def __init__(self, db_path: str | Path, *, lease_seconds: float = 120.0) -> None:
+    def __init__(self, db_path: str | Path, *, lease_seconds: float = 120.0, settle_seconds: float = 120.0) -> None:
+        """lease_seconds: how long a claim blocks other workers. Keep it above your client timeout.
+        settle_seconds: how long after a lost reply an empty voice list is not yet proof that no voice was made.
+        """
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.lease_seconds = float(lease_seconds)
+        self.settle_seconds = float(settle_seconds)
         self._init_db()
 
     @contextlib.contextmanager
@@ -224,6 +235,7 @@ class VoiceSyncGuard:
                 "language": language.strip(),
                 "accent": accent,
                 "access": access,
+                **_voice_options(extra),
             }
         )
         tag = make_tag(intent_key)
@@ -281,6 +293,7 @@ class VoiceSyncGuard:
                 "language": language,
                 "dialect": dialect,
                 "original_speaker_gender": original_speaker_gender,
+                **_voice_options(extra),
             }
         )
         tag = make_tag(intent_key)
@@ -386,6 +399,7 @@ class VoiceSyncGuard:
         now = time.time()
         action: str
         cached_voice_id: str | None = None
+        lost_at = 0.0  # when the last POST was given up on
 
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -418,10 +432,12 @@ class VoiceSyncGuard:
                 conn.execute("COMMIT")
                 raise InFlightError(f"voice intent {intent_key[:16]} is already in flight")
             else:
-                # UNKNOWN or expired PENDING lease: must reconcile against Cartesia before any retry
+                # UNKNOWN or expired PENDING lease: must reconcile against Cartesia before any retry.
+                # updated_at stays as it is: it is the clock for settle_seconds, and asking again must not restart it.
+                lost_at = float(row["updated_at"])
                 conn.execute(
-                    "UPDATE voice_intents SET status = ?, updated_at = ? WHERE intent_key = ?",
-                    (UNKNOWN, now, intent_key),
+                    "UPDATE voice_intents SET status = ? WHERE intent_key = ?",
+                    (UNKNOWN, intent_key),
                 )
                 self._record_event(conn, intent_key, "reconcile_required", row["status"])
                 conn.execute("COMMIT")
@@ -445,19 +461,26 @@ class VoiceSyncGuard:
                     orphans_found=rep.orphans_found,
                     orphans_pruned=rep.orphans_pruned,
                 )
-            # Reconcile succeeded with 0 matching voices on Cartesia: safe to re-claim PENDING for 1 fresh POST
+            # No voice carries the tag. Right after a lost reply that proves nothing: the server may still be making it.
+            waited = now - lost_at
+            if waited < self.settle_seconds:
+                raise UnknownOutcomeError(
+                    f"no voice carries {tag} yet, but the last request was lost {waited:.0f}s ago and may still finish; "
+                    f"call again in {self.settle_seconds - waited:.0f}s"
+                )
             with self._connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
-                    "SELECT status, voice_id FROM voice_intents WHERE intent_key = ?",
+                    "SELECT status, voice_id, updated_at FROM voice_intents WHERE intent_key = ?",
                     (intent_key,),
                 ).fetchone()
                 if row is not None and row["status"] == READY and row["voice_id"]:
                     conn.execute("COMMIT")
                     return SyncResult(voice_id=str(row["voice_id"]), intent_key=intent_key, tag=tag, source="cached")
-                if row is not None and row["status"] == PENDING:
+                # The empty list is only valid for the attempt we looked at. If anything moved since, it is stale.
+                if row is None or row["status"] != UNKNOWN or float(row["updated_at"]) != lost_at:
                     conn.execute("COMMIT")
-                    raise InFlightError(f"voice intent {intent_key[:16]} claimed by another worker")
+                    raise InFlightError(f"voice intent {intent_key[:16]} was taken over by another worker")
                 conn.execute(
                     "UPDATE voice_intents SET status = ?, updated_at = ? WHERE intent_key = ?",
                     (PENDING, time.time(), intent_key),

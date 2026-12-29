@@ -85,6 +85,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "not found"})
             return
 
+        if STATE.mode == "create_late":
+            time.sleep(0.8)  # elevated latency: the voice does not exist yet while the client gives up
+
         with STATE.lock:
             STATE.posts += 1
             n = STATE.posts
@@ -216,7 +219,28 @@ def run_demo(tmp_dir: Path) -> dict:
             "orphans": len(STATE.voices) - 1,
         }
 
-        # 5. 8 concurrent workers provisioning the exact same voice
+        # 5. Slow server: the voice appears only after the client has given up, and the caller asks again at once
+        STATE.reset(mode="create_late")
+        impatient = Cartesia(api_key="local-demo", base_url=base_url, timeout=0.3)
+        guard_slow = VoiceSyncGuard(tmp_dir / "slow.db")
+        answers = []
+        for _ in range(2):
+            try:
+                answers.append(guard_slow.clone(impatient, clip=clip, name="Support EN", language="en").source)
+            except UnknownOutcomeError:
+                answers.append("refused")
+        time.sleep(1.2)
+        slow_res = guard_slow.clone(c1, clip=clip, name="Support EN", language="en")
+        guarded_slow = {
+            "posts": STATE.posts,
+            "created": len(STATE.voices),
+            "returned": slow_res.voice_id,
+            "source": slow_res.source,
+            "orphans": len(STATE.voices) - 1,
+            "answers": answers,
+        }
+
+        # 6. 8 concurrent workers provisioning the exact same voice
         STATE.reset(mode="ok", fail_first=0)
         guard_conc = VoiceSyncGuard(tmp_dir / "conc.db")
 
@@ -241,6 +265,7 @@ def run_demo(tmp_dir: Path) -> dict:
             "sdk_timeout": sdk_timeout,
             "guarded_502": guarded_502,
             "guarded_localize": guarded_localize,
+            "guarded_slow": guarded_slow,
             "concurrent": concurrent,
         }
     finally:
@@ -256,4 +281,5 @@ if __name__ == "__main__":
     print(f"SDK alone, timeout after create  {r['sdk_timeout']['posts']} POSTs, {r['sdk_timeout']['created']} voices created, {r['sdk_timeout']['orphans']} orphans leaked (returned {r['sdk_timeout']['returned']})")
     print(f"SDK + voice-sync-once (clone)    {r['guarded_502']['posts']} POST, {r['guarded_502']['created']} voice created, {r['guarded_502']['orphans']} orphans ({r['guarded_502']['source']} {r['guarded_502']['returned']})")
     print(f"SDK + voice-sync-once (localize) {r['guarded_localize']['posts']} POST, {r['guarded_localize']['created']} voice created, {r['guarded_localize']['orphans']} orphans ({r['guarded_localize']['source']} {r['guarded_localize']['returned']})")
+    print(f"SDK + voice-sync-once (slow)     {r['guarded_slow']['posts']} POST, {r['guarded_slow']['created']} voice created, {r['guarded_slow']['orphans']} orphans (asked twice too early: {', '.join(r['guarded_slow']['answers'])}; then {r['guarded_slow']['source']} {r['guarded_slow']['returned']})")
     print(f"8 concurrent workers             {r['concurrent']['posts']} POST, {r['concurrent']['created']} voice created, {r['concurrent']['orphans']} orphans")

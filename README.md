@@ -1,8 +1,8 @@
 # voice-sync-once
 
 A voice pipeline calls `client.voices.clone()` or `client.voices.localize()`. The voice is created on the server, then a
-502 or client timeout drops the reply. `cartesia` 5.8.0 retries twice on its own with no idempotency key — creating three
-voices for one call and leaking two orphan IDs the caller never receives.
+502 or client timeout drops the reply. `cartesia` 5.8.0 retries up to twice on its own with no idempotency key. Each lost
+reply leaves one more voice behind: up to three voices for one call, two of them with IDs the caller never receives.
 
 ```
 python demo_cartesia.py
@@ -15,8 +15,11 @@ SDK alone, 502 after create      3 POSTs, 3 voices created, 2 orphans leaked (re
 SDK alone, timeout after create  3 POSTs, 3 voices created, 2 orphans leaked (returned voice_0003)
 SDK + voice-sync-once (clone)    1 POST, 1 voice created, 0 orphans (reconciled voice_0001)
 SDK + voice-sync-once (localize) 1 POST, 1 voice created, 0 orphans (reconciled voice_0001)
+SDK + voice-sync-once (slow)     1 POST, 1 voice created, 0 orphans (asked twice too early: refused, refused; then reconciled voice_0001)
 8 concurrent workers             1 POST, 1 voice created, 0 orphans
 ```
+
+The first two rows lose the reply twice in a row. In the `slow` row the voice appears only after the client has given up.
 
 The client in the demo is the real `cartesia` 5.8.0 package. The Voices API server is a local stand-in on `127.0.0.1` and
 the audio bytes are synthetic.
@@ -72,7 +75,9 @@ fingerprint `[vkey:<16-hex>]` stored in `description`:
 - **1 matching voice found** → adopts its real `voice_id` without sending another `POST`.
 - **>1 matching voices found** → keeps the oldest canonical voice and reports the orphan IDs (only deletes them when
   `prune_orphans=True` is explicitly passed).
-- **0 matching voices found** (after a clean `list()` call) → safe to run one fresh `POST`.
+- **0 matching voices found** less than `settle_seconds` (default 120) after the reply was lost → refuses with
+  `UnknownOutcomeError`. A slow server may still be making the voice, so an empty list proves nothing yet.
+- **0 matching voices found** after that time → runs one fresh `POST`.
 - **`list()` itself fails** → fails closed with `UnknownOutcomeError`; never sends a blind retry.
 
 Health check for cron or CI:
@@ -87,13 +92,18 @@ Exits `0` when no intents are `unknown` or `pending`, `1` when reconciliation is
 
 1. **Zero hidden SDK retries** on `clone` and `localize` (`client.with_options(max_retries=0)`).
 2. **Pre-flight clip checks** enforce the documented 16 MB Instant Voice Clone limit and non-empty inputs before network or DB writes.
-3. **Deterministic content fingerprinting** ties each intent to the exact clip SHA-256 + voice parameters.
+3. **Deterministic content fingerprinting** ties each intent to the exact clip SHA-256 + voice parameters. `description` is not part
+   of it: the same clip with a new description returns the voice you already have.
 4. **Fail-closed reconciliation** filters strictly by `is_owner=True` and exact `[vkey:...]` tag match (never trusts fuzzy search alone).
-5. **Concurrent worker safety** serializes parallel callers via SQLite `BEGIN IMMEDIATE` so 8 workers send 1 `POST`.
+5. **Concurrent worker safety** serializes parallel callers via SQLite `BEGIN IMMEDIATE` so 8 workers send 1 `POST`. The others get the
+   finished voice or `InFlightError`.
 6. **No silent deletion** of duplicate voices unless the caller opts in with `prune_orphans=True`.
 
 ## Limits
 
+- `settle_seconds` is a waiting time, not proof. If Cartesia finishes a request later than that, a second voice is still
+  possible. Keep `lease_seconds` above your client timeout (the SDK default is 60 seconds).
+- A voice deleted on Cartesia by hand is still returned from the local database.
 - Uses `description` to carry the `[vkey:<16-hex>]` tag because the API has no dedicated idempotency header. If another tool
   overwrites or strips `description` on Cartesia, reconciliation will not find the voice.
 - The real server-side fix is an `Idempotency-Key` header enabled in Cartesia's Stainless config and enforced on
@@ -109,8 +119,15 @@ python -m pytest
 python break_it.py
 ```
 
-24 unit tests + 4 live-SDK stand-in tests (`28 passed`). `break_it.py` mutates `voice_sync_once.py` in 31 ways, one line at
-a time, and checks whether the test suite catches every break (`31 breaks, 0 missed`).
+28 unit tests + 5 tests with the real SDK against the stand-in server (`33 passed`). `break_it.py` breaks
+`voice_sync_once.py` in 38 ways, one at a time, and checks whether the tests notice (`38 breaks, 0 missed`).
+
+## Fixed on 30 December 2026
+
+The first version trusted an empty voice list at once. With a slow server, a caller who asked again straight away got a
+second voice: the very thing this library is meant to stop. All 28 tests were green, because none of them had a voice that
+appears late. The same review found that two workers could act on an outdated empty list, and that extra options such as
+`tagline` were left out of the fingerprint. Each case now has a test.
 
 Python 3.11+, `voice_sync_once.py` uses only the standard library. Not affiliated with Cartesia. Built with an AI coding
 agent. MIT license.

@@ -36,6 +36,13 @@ def test_guard_prevents_duplicates_and_reconciles_clone_and_localize(results):
     assert results["guarded_localize"]["source"] == "reconciled"
 
 
+def test_slow_server_and_an_impatient_caller_still_make_one_voice(results):
+    slow = results["guarded_slow"]
+    assert slow["answers"] == ["refused", "refused"]
+    assert (slow["posts"], slow["created"], slow["orphans"]) == (1, 1, 0)
+    assert slow["source"] == "reconciled"
+
+
 def test_concurrent_workers_create_single_voice(results):
     assert results["concurrent"]["posts"] == 1
     assert results["concurrent"]["created"] == 1
